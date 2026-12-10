@@ -17,8 +17,8 @@ use crate::config::{
     ClientConfig, FromClientConfig, FromClientConfigAndContext, NativeClientConfig,
 };
 use crate::consumer::{
-    CommitMode, Consumer, ConsumerContext, ConsumerGroupMetadata, DefaultConsumerContext,
-    RebalanceProtocol,
+    BatchConsume, CommitMode, Consumer, ConsumerContext, ConsumerGroupMetadata,
+    DefaultConsumerContext, RebalanceProtocol,
 };
 use crate::error::{IsError, KafkaError, KafkaResult, RDKafkaError};
 use crate::groups::GroupList;
@@ -771,6 +771,37 @@ where
 
     fn rebalance_protocol(&self) -> RebalanceProtocol {
         self.client.native_client().rebalance_protocol()
+    }
+}
+
+impl<C> BatchConsume<C> for BaseConsumer<C>
+where
+    C: ConsumerContext,
+{
+    fn poll_batch<T: Into<Timeout>>(
+        &self,
+        max_messages: usize,
+        timeout: T,
+    ) -> KafkaResult<Vec<KafkaResult<BorrowedMessage<'_>>>> {
+        if max_messages == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf: Vec<*mut RDKafkaMessage> = Vec::with_capacity(max_messages);
+        unsafe {
+            let p = buf.as_mut_ptr();
+            std::mem::forget(buf);
+            let n = rdsys::rd_kafka_consume_batch_queue(
+                self.get_queue().ptr(),
+                timeout.into().as_millis(),
+                p,
+                max_messages,
+            );
+            buf = Vec::from_raw_parts(p, n.max(0) as usize, max_messages);
+        }
+        Ok(buf
+            .iter()
+            .map(|&p| unsafe { BorrowedMessage::from_batch_ptr(p) })
+            .collect())
     }
 }
 

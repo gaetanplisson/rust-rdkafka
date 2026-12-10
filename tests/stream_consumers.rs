@@ -931,6 +931,7 @@ async fn test_consume_partition_order() {
         let main_message =
             time::timeout(Duration::from_millis(100), consumer.stream().next()).await;
         assert!(main_message.is_err());
+        drop(main_message);
 
         drop(consumer);
         worker.await.unwrap();

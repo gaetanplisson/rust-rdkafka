@@ -400,3 +400,33 @@ where
     /// Reports the rebalance protocol in use.
     fn rebalance_protocol(&self) -> RebalanceProtocol;
 }
+
+/// Trait for batch consumption of messages from a Kafka consumer.
+///
+/// This trait is implemented by all consumer types and uses librdkafka's
+/// `rd_kafka_consume_batch_queue` under the hood. Unlike [`Consumer::poll`]
+///-style single-message consumption, `poll_batch` retrieves multiple messages
+/// in a single call.
+///
+/// The returned [`BorrowedMessage`]s are zero-copy: their `payload()` and
+/// `key()` methods return slices that point directly into librdkafka's
+/// internal buffers.
+pub trait BatchConsume<C = DefaultConsumerContext>
+where
+    C: ConsumerContext,
+{
+    /// Polls the consumer queue for a batch of up to `max_messages` messages.
+    ///
+    /// Returns a vector where each element is either a successfully received
+    /// [`BorrowedMessage`] or a [`KafkaError`] (e.g. `PartitionEOF`). The
+    /// vector is empty if the timeout elapsed with no messages.
+    ///
+    /// Note: this method only retrieves messages. Rebalance, stats, and other
+    /// events are not served by this call — continue to call
+    /// [`BaseConsumer::poll`] periodically to handle them.
+    fn poll_batch<T: Into<Timeout>>(
+        &self,
+        max_messages: usize,
+        timeout: T,
+    ) -> KafkaResult<Vec<KafkaResult<BorrowedMessage<'_>>>>;
+}

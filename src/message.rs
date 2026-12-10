@@ -307,8 +307,8 @@ impl Headers for BorrowedHeaders {
 /// To transform a `BorrowedMessage` into a [`OwnedMessage`], use the
 /// [`detach`](BorrowedMessage::detach) method.
 pub struct BorrowedMessage<'a> {
-    ptr: NativePtr<RDKafkaMessage>,
-    _event: Arc<NativeEvent>,
+    ptr: *mut RDKafkaMessage,
+    _event: Option<Arc<NativeEvent>>,
     _owner: PhantomData<&'a u8>,
 }
 
@@ -320,18 +320,32 @@ unsafe impl KafkaDrop for RDKafkaMessage {
     const DROP: unsafe extern "C" fn(*mut Self) = no_op;
 }
 
+impl Drop for BorrowedMessage<'_> {
+    fn drop(&mut self) {
+        // Batch-consumed messages (no owning event) must be freed individually.
+        if self._event.is_none() {
+            unsafe { rdsys::rd_kafka_message_destroy(self.ptr) }
+        }
+    }
+}
+
 impl fmt::Debug for BorrowedMessage<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "Message {{ ptr: {:?}, event_ptr: {:?} }}",
-            self.ptr(),
-            self._event.ptr()
+            self.ptr,
+            self._event.as_ref().map(|e| e.ptr())
         )
     }
 }
 
 impl<'a> BorrowedMessage<'a> {
+    #[inline]
+    fn msg(&self) -> &RDKafkaMessage {
+        unsafe { &*self.ptr }
+    }
+
     /// Creates a new `BorrowedMessage` that wraps the native Kafka message
     /// pointer returned by a consumer. The lifetime of the message will be
     /// bound to the lifetime of the consumer passed as parameter. This method
@@ -353,8 +367,34 @@ impl<'a> BorrowedMessage<'a> {
             Err(err)
         } else {
             Ok(BorrowedMessage {
+                ptr: ptr.ptr(),
+                _event: Some(event),
+                _owner: PhantomData,
+            })
+        }
+    }
+
+    /// Creates a new `BorrowedMessage` from a batch-consumed native message
+    /// pointer (as returned by `rd_kafka_consume_batch_queue`). The message is
+    /// owned by the returned struct and will be destroyed with
+    /// `rd_kafka_message_destroy` when dropped.
+    pub(crate) unsafe fn from_batch_ptr(
+        ptr: *mut RDKafkaMessage,
+    ) -> KafkaResult<BorrowedMessage<'static>> {
+        let msg = &*ptr;
+        if msg.err.is_error() {
+            let err = match msg.err {
+                rdsys::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__PARTITION_EOF => {
+                    KafkaError::PartitionEOF(msg.partition)
+                }
+                e => KafkaError::MessageConsumption(e.into()),
+            };
+            rdsys::rd_kafka_message_destroy(ptr);
+            Err(err)
+        } else {
+            Ok(BorrowedMessage {
                 ptr,
-                _event: event,
+                _event: None,
                 _owner: PhantomData,
             })
         }
@@ -370,8 +410,8 @@ impl<'a> BorrowedMessage<'a> {
         _client: &'a C,
     ) -> DeliveryResult<'a> {
         let borrowed_message = BorrowedMessage {
-            ptr: NativePtr::from_ptr(ptr).unwrap(),
-            _event: event,
+            ptr,
+            _event: Some(event),
             _owner: PhantomData,
         };
         if (*ptr).err.is_error() {
@@ -386,22 +426,22 @@ impl<'a> BorrowedMessage<'a> {
 
     /// Returns a pointer to the [`RDKafkaMessage`].
     pub fn ptr(&self) -> *mut RDKafkaMessage {
-        self.ptr.ptr()
+        self.ptr
     }
 
     /// Returns a pointer to the message's [`RDKafkaTopic`]
     pub fn topic_ptr(&self) -> *mut RDKafkaTopic {
-        self.ptr.rkt
+        self.msg().rkt
     }
 
     /// Returns the length of the key field of the message.
     pub fn key_len(&self) -> usize {
-        self.ptr.key_len
+        self.msg().key_len
     }
 
     /// Returns the length of the payload field of the message.
     pub fn payload_len(&self) -> usize {
-        self.ptr.len
+        self.msg().len
     }
 
     /// Clones the content of the `BorrowedMessage` and returns an
@@ -425,37 +465,37 @@ impl Message for BorrowedMessage<'_> {
     type Headers = BorrowedHeaders;
 
     fn key(&self) -> Option<&[u8]> {
-        unsafe { util::ptr_to_opt_slice(self.ptr.key, self.ptr.key_len) }
+        unsafe { util::ptr_to_opt_slice(self.msg().key, self.msg().key_len) }
     }
 
     fn payload(&self) -> Option<&[u8]> {
-        unsafe { util::ptr_to_opt_slice(self.ptr.payload, self.ptr.len) }
+        unsafe { util::ptr_to_opt_slice(self.msg().payload, self.msg().len) }
     }
 
     unsafe fn payload_mut(&mut self) -> Option<&mut [u8]> {
-        util::ptr_to_opt_mut_slice(self.ptr.payload, self.ptr.len)
+        util::ptr_to_opt_mut_slice((*self.ptr).payload, (*self.ptr).len)
     }
 
     fn topic(&self) -> &str {
         unsafe {
-            CStr::from_ptr(rdsys::rd_kafka_topic_name(self.ptr.rkt))
+            CStr::from_ptr(rdsys::rd_kafka_topic_name(self.msg().rkt))
                 .to_str()
                 .expect("Topic name is not valid UTF-8")
         }
     }
 
     fn partition(&self) -> i32 {
-        self.ptr.partition
+        self.msg().partition
     }
 
     fn offset(&self) -> i64 {
-        self.ptr.offset
+        self.msg().offset
     }
 
     fn timestamp(&self) -> Timestamp {
         let mut timestamp_type = rdsys::rd_kafka_timestamp_type_t::RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
         let timestamp =
-            unsafe { rdsys::rd_kafka_message_timestamp(self.ptr.ptr(), &mut timestamp_type) };
+            unsafe { rdsys::rd_kafka_message_timestamp(self.ptr, &mut timestamp_type) };
         if timestamp == -1 {
             Timestamp::NotAvailable
         } else {
@@ -476,7 +516,7 @@ impl Message for BorrowedMessage<'_> {
     fn headers(&self) -> Option<&BorrowedHeaders> {
         let mut native_headers_ptr = ptr::null_mut();
         unsafe {
-            let err = rdsys::rd_kafka_message_headers(self.ptr.ptr(), &mut native_headers_ptr);
+            let err = rdsys::rd_kafka_message_headers(self.ptr, &mut native_headers_ptr);
             match err.into() {
                 RDKafkaErrorCode::NoError => {
                     Some(BorrowedHeaders::from_native_ptr(self, native_headers_ptr))

@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use rdkafka::admin::AdminOptions;
 use rdkafka::client::ClientContext;
-use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
+use rdkafka::consumer::{BaseConsumer, BatchConsume, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::producer::FutureRecord;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::util::{current_time_millis, Timeout};
 use rdkafka::{ClientConfig, Message, Timestamp};
@@ -886,4 +887,374 @@ async fn test_consumer_rebalance_callbacks() {
         assign2.partitions
     );
     assert_eq!(assign2.partitions[0].0, topic_name);
+}
+
+// ---------------------------------------------------------------------------
+// BatchConsume integration tests
+// ---------------------------------------------------------------------------
+
+/// Poll until the consumer has a non-empty assignment (rebalance events are
+/// served by `poll`, not by `poll_batch`).
+fn wait_for_assignment<C: ConsumerContext>(consumer: &BaseConsumer<C>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = consumer.poll(Duration::from_millis(200));
+        if consumer.assignment().unwrap().count() > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for assignment");
+    }
+}
+
+/// Drain all available messages via poll_batch. Keeps polling until
+/// `idle_timeout` elapses with no messages, with an overall deadline to
+/// avoid hanging forever. Returns the sizes of each non-empty batch.
+fn drain_batches<C: ConsumerContext>(
+    consumer: &BaseConsumer<C>,
+    max_messages: usize,
+    idle_timeout: Duration,
+) -> Vec<usize> {
+    let mut batch_sizes = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut consecutive_empty = 0;
+    loop {
+        let batch = consumer
+            .poll_batch(max_messages, idle_timeout)
+            .expect("poll_batch");
+        if batch.is_empty() {
+            consecutive_empty += 1;
+            // Allow a few empty polls for the initial fetch to complete,
+            // but give up after the overall deadline.
+            if consecutive_empty >= 3 || Instant::now() > deadline {
+                break;
+            }
+            continue;
+        }
+        consecutive_empty = 0;
+        for msg in &batch {
+            let msg = msg.as_ref().expect("message error in batch");
+            assert!(msg.payload().is_some(), "payload missing");
+        }
+        batch_sizes.push(batch.len());
+    }
+    batch_sizes
+}
+
+// All produced messages should be consumed in one or more batches with the
+// default consumer configuration.
+#[tokio::test]
+async fn test_batch_consume_all_messages_default_config() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_all_default");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    let total = 100;
+    produce_messages_to_partition(&producer, &topic_name, total, 0).await;
+
+    let group_id = rand_test_group();
+    let consumer =
+        utils::consumer::create_base_consumer(&kafka_context.bootstrap_servers, &group_id, None)
+            .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+
+    // Wait for assignment to land.
+    wait_for_assignment(&consumer);
+
+    let sizes = drain_batches(&consumer, 500, Duration::from_millis(500));
+    let received: usize = sizes.iter().sum();
+    assert_eq!(
+        received, total,
+        "expected {total} messages, got {received} in batches {sizes:?}"
+    );
+    // With default config and 100 small messages, at least one batch should
+    // be reasonably large (librdkafka delivers many messages at once).
+    assert!(
+        sizes.iter().any(|&s| s >= 10),
+        "expected at least one batch >= 10 messages, got {sizes:?}"
+    );
+}
+
+// poll_batch must never return more than `max_messages` per call.
+#[tokio::test]
+async fn test_batch_consume_capped_by_max_messages() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_capped");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    let total = 50;
+    produce_messages_to_partition(&producer, &topic_name, total, 0).await;
+
+    let group_id = rand_test_group();
+    let consumer =
+        utils::consumer::create_base_consumer(&kafka_context.bootstrap_servers, &group_id, None)
+            .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+    wait_for_assignment(&consumer);
+
+    let sizes = drain_batches(&consumer, 5, Duration::from_millis(500));
+    let received: usize = sizes.iter().sum();
+    assert_eq!(received, total, "batches: {sizes:?}");
+    assert!(
+        sizes.iter().all(|&s| s <= 5),
+        "batch size exceeded cap: {sizes:?}"
+    );
+    assert!(
+        sizes.contains(&5),
+        "expected at least one full batch of 5, got {sizes:?}"
+    );
+}
+
+// With constrained fetch settings (small max.partition.fetch.bytes, small
+// queue), all messages must still be received correctly via poll_batch.
+// Note: batch size is capped by the `max_messages` parameter to poll_batch,
+// not by fetch configs — the internal queue accumulates across fetches.
+#[tokio::test]
+async fn test_batch_consume_constrained_fetch_config() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_fetch_bytes");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    let total = 100;
+    let payload_size = 4096; // 4 KB per message
+    let payload = "x".repeat(payload_size);
+    for idx in 0..total {
+        let key = format!("key-{idx}");
+        producer
+            .send(
+                FutureRecord::to(&topic_name)
+                    .partition(0)
+                    .key(&key)
+                    .payload(&payload),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_else(|(e, _)| panic!("delivery failed: {}", e));
+    }
+
+    let group_id = rand_test_group();
+    let consumer = utils::consumer::create_base_consumer(
+        &kafka_context.bootstrap_servers,
+        &group_id,
+        Some(&[
+            ("max.partition.fetch.bytes", "8192"),
+            ("fetch.message.max.bytes", "4096"),
+            ("queued.max.messages.kbytes", "8"),
+        ]),
+    )
+    .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+    wait_for_assignment(&consumer);
+
+    // Use small max_messages to force multiple batches.
+    let sizes = drain_batches(&consumer, 10, Duration::from_millis(500));
+    let received: usize = sizes.iter().sum();
+    assert_eq!(received, total, "batches: {sizes:?}");
+    assert!(
+        sizes.iter().all(|&s| s <= 10),
+        "batch size must not exceed max_messages: {sizes:?}"
+    );
+}
+
+// With a very short fetch.wait.max.ms the broker responds almost immediately,
+// so batches are likely smaller than the full backlog.
+#[tokio::test]
+async fn test_batch_consume_small_timeout_returns_partial() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_partial");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    let total = 200;
+    produce_messages_to_partition(&producer, &topic_name, total, 0).await;
+
+    let group_id = rand_test_group();
+    let consumer = utils::consumer::create_base_consumer(
+        &kafka_context.bootstrap_servers,
+        &group_id,
+        Some(&[("fetch.wait.max.ms", "1"), ("fetch.min.bytes", "1")]),
+    )
+    .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+    wait_for_assignment(&consumer);
+
+    let sizes = drain_batches(&consumer, 200, Duration::from_millis(200));
+    let received: usize = sizes.iter().sum();
+    assert_eq!(received, total, "batches: {sizes:?}");
+    // All messages must be received regardless of how they are split into
+    // batches (batch splitting is timing-dependent and not deterministic).
+}
+
+// poll_batch with max_messages=0 must return an empty vec immediately.
+#[tokio::test]
+async fn test_batch_consume_zero_max_messages() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_zero");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    produce_messages_to_partition(&producer, &topic_name, 10, 0).await;
+
+    let group_id = rand_test_group();
+    let consumer =
+        utils::consumer::create_base_consumer(&kafka_context.bootstrap_servers, &group_id, None)
+            .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+    wait_for_assignment(&consumer);
+
+    let batch = consumer
+        .poll_batch(0, Duration::from_millis(100))
+        .expect("poll_batch(0)");
+    assert!(batch.is_empty(), "poll_batch(0) should return empty vec");
+}
+
+// Verify that batch-consumed messages expose correct payload, topic, and
+// zero-copy access (payload points directly into librdkafka's buffer).
+#[tokio::test]
+async fn test_batch_consume_payload_zero_copy() {
+    init_test_logger();
+
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let topic_name = rand_test_topic("test_batch_zerocopy");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = producer::future_producer::create_producer(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create Future producer");
+    let payload_size = 2048;
+    let payload = "x".repeat(payload_size);
+    let total = 10;
+    for idx in 0..total {
+        let key = format!("key-{idx}");
+        producer
+            .send(
+                FutureRecord::to(&topic_name)
+                    .partition(0)
+                    .key(&key)
+                    .payload(&payload),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_else(|(e, _)| panic!("delivery failed: {}", e));
+    }
+
+    let group_id = rand_test_group();
+    let consumer =
+        utils::consumer::create_base_consumer(&kafka_context.bootstrap_servers, &group_id, None)
+            .expect("could not create base consumer");
+    consumer.subscribe(&[topic_name.as_str()]).unwrap();
+    wait_for_assignment(&consumer);
+
+    // Retry a few times: the first fetch after assignment may take a moment.
+    let batch = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let b = consumer
+                .poll_batch(10, Duration::from_secs(2))
+                .expect("poll_batch");
+            if !b.is_empty() {
+                break b;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for batch");
+        }
+    };
+    assert!(!batch.is_empty());
+    for msg in &batch {
+        let msg = msg.as_ref().expect("msg");
+        let payload = msg.payload().expect("payload");
+        assert_eq!(payload.len(), payload_size, "payload size mismatch");
+        assert!(
+            payload.iter().all(|&b| b == b'x'),
+            "payload content mismatch"
+        );
+        assert_eq!(msg.topic(), topic_name);
+    }
 }

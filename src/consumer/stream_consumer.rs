@@ -22,8 +22,8 @@ use crate::client::{Client, EventPollResult, NativeQueue};
 use crate::config::{ClientConfig, FromClientConfig, FromClientConfigAndContext};
 use crate::consumer::base_consumer::{BaseConsumer, PartitionQueue};
 use crate::consumer::{
-    CommitMode, Consumer, ConsumerContext, ConsumerGroupMetadata, DefaultConsumerContext,
-    RebalanceProtocol,
+    BatchConsume, CommitMode, Consumer, ConsumerContext, ConsumerGroupMetadata,
+    DefaultConsumerContext, RebalanceProtocol,
 };
 use crate::error::{KafkaError, KafkaResult};
 use crate::groups::GroupList;
@@ -551,6 +551,19 @@ where
 
     fn rebalance_protocol(&self) -> RebalanceProtocol {
         self.base.rebalance_protocol()
+    }
+}
+
+impl<C, R> BatchConsume<C> for StreamConsumer<C, R>
+where
+    C: ConsumerContext,
+{
+    fn poll_batch<T: Into<Timeout>>(
+        &self,
+        max_messages: usize,
+        timeout: T,
+    ) -> KafkaResult<Vec<KafkaResult<BorrowedMessage<'_>>>> {
+        self.base.poll_batch(max_messages, timeout)
     }
 }
 
