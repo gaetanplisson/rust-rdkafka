@@ -940,3 +940,216 @@ async fn test_custom_partitioner_threaded_producer() {
         assert_eq!(message.partition(), 2);
     }
 }
+
+// `BaseProducer::produce_batch` delegates to librdkafka's
+// `rd_kafka_produce_batch`, enqueuing a whole slice of records against one
+// topic/partition. This test produces a batch of N
+// records through `produce_batch`, flushes, and asserts that every record
+// reached the delivery callback with no error, the expected payload/key, the
+// target partition, and the per-record delivery opaque intact. A regression
+// that dropped records, mis-routed them to another partition, or lost the
+// opaque would fail one of these assertions.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_base_producer_produce_batch() {
+    init_test_logger();
+
+    let context = CollectingContext::new();
+    let topic_name = rand_test_topic("test_base_producer_produce_batch");
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = base_producer_utils::create_base_producer_with_context(
+        &kafka_context.bootstrap_servers,
+        context.clone(),
+        &[],
+    )
+    .expect("failed to create base producer");
+
+    const N: usize = 50;
+    let payloads: Vec<String> = (0..N).map(|id| format!("payload-{}", id)).collect();
+    let keys: Vec<String> = (0..N).map(|id| format!("key-{}", id)).collect();
+    let records: Vec<BaseRecord<'_, String, String, usize>> = (0..N)
+        .map(|id| {
+            BaseRecord::with_opaque_to(&topic_name, id)
+                .payload(&payloads[id])
+                .key(&keys[id])
+        })
+        .collect();
+
+    producer
+        .produce_batch(&topic_name, 0, records)
+        .expect("produce_batch should enqueue all records");
+
+    producer.flush(Duration::from_secs(20)).unwrap();
+
+    let delivery_results = context.results.lock().unwrap();
+    assert_eq!(
+        delivery_results.len(),
+        N,
+        "every record in the batch should reach the delivery callback"
+    );
+
+    let mut ids = HashSet::new();
+    for (message, error, id) in &(*delivery_results) {
+        assert_eq!(error, &None, "unexpected delivery error for id {}", id);
+        assert_eq!(message.partition(), 0);
+        let expected_payload = format!("payload-{}", id);
+        let expected_key = format!("key-{}", id);
+        assert_eq!(
+            message.payload_view::<str>(),
+            Some(Ok(expected_payload.as_str()))
+        );
+        assert_eq!(message.key_view::<str>(), Some(Ok(expected_key.as_str())));
+        assert_eq!(message.topic(), topic_name.as_str());
+        ids.insert(*id);
+    }
+    assert_eq!(ids.len(), N, "each opaque id should be delivered exactly once");
+}
+
+// Rejected records must be returned in order with their opaque and headers,
+// whether they were rejected individually (message too large), because the queue
+// was full, or never handed to librdkafka. Accepted records must not be
+// returned, and every opaque must be released exactly once. No broker is needed.
+#[test]
+fn test_base_producer_produce_batch_partial_failure() {
+    init_test_logger();
+
+    struct ArcContext;
+    impl ClientContext for ArcContext {}
+    impl ProducerContext for ArcContext {
+        type DeliveryOpaque = Arc<usize>;
+        fn delivery(&self, _: &DeliveryResult, _: Self::DeliveryOpaque) {}
+    }
+
+    let producer = base_producer_utils::create_base_producer_with_context(
+        "127.0.0.1:1",
+        ArcContext,
+        &[
+            ("queue.buffering.max.messages", "100"),
+            ("message.max.bytes", "1000"),
+        ],
+    )
+    .expect("failed to create base producer");
+
+    const N: usize = 250;
+    const TOO_LARGE: usize = 3;
+    let opaques: Vec<Arc<usize>> = (0..N).map(Arc::new).collect();
+    let large_payload = "x".repeat(2000);
+    let records: Vec<BaseRecord<'_, str, str, Arc<usize>>> = opaques
+        .iter()
+        .map(|opaque| {
+            let id = **opaque;
+            BaseRecord::with_opaque_to("produce_batch_partial_failure", opaque.clone())
+                .payload(if id == TOO_LARGE {
+                    large_payload.as_str()
+                } else {
+                    "ok"
+                })
+                .headers(OwnedHeaders::new().insert(Header {
+                    key: "id",
+                    value: Some(&id.to_string()),
+                }))
+        })
+        .collect();
+    let buffer = records.as_ptr();
+
+    let (err, rejected) = producer
+        .produce_batch("produce_batch_partial_failure", 0, records)
+        .expect_err("some records should be rejected");
+
+    assert_eq!(
+        err,
+        KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge)
+    );
+    assert_eq!(rejected.as_ptr(), buffer, "the input Vec should be reused");
+
+    let ids: Vec<usize> = rejected.iter().map(|r| *r.delivery_opaque).collect();
+    let expected: Vec<usize> = std::iter::once(TOO_LARGE).chain(101..N).collect();
+    assert_eq!(ids, expected);
+    for record in &rejected {
+        let header = record.headers.as_ref().unwrap().get(0);
+        let id = record.delivery_opaque.to_string();
+        assert_eq!(header.value, Some(id.as_bytes()));
+    }
+
+    // Only the accepted records are still referenced, by librdkafka.
+    drop(rejected);
+    let accepted = opaques.iter().filter(|o| Arc::strong_count(o) == 2).count();
+    assert_eq!(accepted, 100);
+
+    drop(producer);
+    for opaque in &opaques {
+        assert_eq!(Arc::strong_count(opaque), 1, "opaque {} leaked", opaque);
+    }
+}
+
+// Same as `test_base_producer_produce_batch` but exercises the
+// `ThreadedProducer::produce_batch` delegating wrapper (whose polling thread
+// serves the delivery callbacks), confirming the batch path works through
+// both producer types.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_threaded_producer_produce_batch() {
+    init_test_logger();
+
+    let context = CollectingContext::new();
+    let topic_name = rand_test_topic("test_threaded_producer_produce_batch");
+    let kafka_context = KafkaContext::shared()
+        .await
+        .expect("could not create kafka context");
+    let admin_client = admin::create_admin_client(&kafka_context.bootstrap_servers)
+        .await
+        .expect("Could not create admin client");
+    admin_client
+        .create_topics(
+            &admin::new_topic_vec(&topic_name, Some(1)),
+            &AdminOptions::default(),
+        )
+        .await
+        .expect("could not create topic");
+
+    let producer = base_producer_utils::create_threaded_producer_with_context(
+        &kafka_context.bootstrap_servers,
+        context.clone(),
+        &[],
+    )
+    .expect("failed to create threaded producer");
+
+    const N: usize = 30;
+    let records: Vec<BaseRecord<'_, str, str, usize>> = (0..N)
+        .map(|id| {
+            BaseRecord::with_opaque_to(&topic_name, id)
+                .payload("A")
+                .key("B")
+        })
+        .collect();
+
+    producer
+        .produce_batch(&topic_name, 0, records)
+        .expect("produce_batch should enqueue all records");
+
+    producer.flush(Duration::from_secs(20)).unwrap();
+
+    let delivery_results = context.results.lock().unwrap();
+    assert_eq!(delivery_results.len(), N);
+
+    let mut ids = HashSet::new();
+    for (message, error, id) in &(*delivery_results) {
+        assert_eq!(error, &None);
+        assert_eq!(message.partition(), 0);
+        assert_eq!(message.payload_view::<str>(), Some(Ok("A")));
+        assert_eq!(message.key_view::<str>(), Some(Ok("B")));
+        ids.insert(*id);
+    }
+    assert_eq!(ids.len(), N);
+}
