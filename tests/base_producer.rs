@@ -943,7 +943,7 @@ async fn test_custom_partitioner_threaded_producer() {
 
 // `BaseProducer::produce_batch` delegates to librdkafka's
 // `rd_kafka_produce_batch`, enqueuing a whole slice of records against one
-// topic/partition. This test produces a batch of N
+// topic/partition in a single FFI call. This test produces a batch of N
 // records through `produce_batch`, flushes, and asserts that every record
 // reached the delivery callback with no error, the expected payload/key, the
 // target partition, and the per-record delivery opaque intact. A regression
@@ -1018,8 +1018,8 @@ async fn test_base_producer_produce_batch() {
 }
 
 // Rejected records must be returned in order with their opaque and headers,
-// whether they were rejected individually (message too large), because the queue
-// was full, or never handed to librdkafka. Accepted records must not be
+// whether they were rejected individually (message too large) or because the
+// queue was full. Accepted records must not be
 // returned, and every opaque must be released exactly once. No broker is needed.
 #[test]
 fn test_base_producer_produce_batch_partial_failure() {

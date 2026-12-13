@@ -44,7 +44,7 @@
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::{self, MaybeUninit};
+use std::mem;
 use std::os::raw::c_void;
 use std::ptr;
 use std::slice;
@@ -77,10 +77,6 @@ use super::NoCustomPartitioner;
 //
 // ********** BASE PRODUCER **********
 //
-
-/// Number of messages passed to librdkafka by each `rd_kafka_produce_batch`
-/// call. They are stored on the stack, using 72 bytes each on 64-bit platforms.
-const PRODUCE_BATCH_CHUNK_SIZE: usize = 64;
 
 /// A record for the [`BaseProducer`] and [`ThreadedProducer`].
 ///
@@ -508,14 +504,13 @@ where
         }
     }
 
-    /// Sends a batch of messages to Kafka.
+    /// Sends a batch of messages to Kafka in a single call.
     ///
     /// This method is a thin wrapper around librdkafka's
-    /// `rd_kafka_produce_batch`, which enqueues the provided records against
-    /// the same topic and partition. Records are passed to librdkafka in
-    /// fixed-size chunks stored on the stack, and rejected records are returned
-    /// in the `Vec` that was passed in, so no memory is allocated per batch
-    /// beyond librdkafka's own copy of the messages and the topic handle. As with
+    /// `rd_kafka_produce_batch`, which enqueues all the provided records
+    /// against the same topic and partition in one shot. Rejected records are
+    /// returned in the `Vec` that was passed in: the only buffer allocated by
+    /// this method is the array of native messages required by librdkafka. As with
     /// [`BaseProducer::send`], each record carries its own
     /// [`DeliveryOpaque`](ProducerContext::DeliveryOpaque) which will be
     /// forwarded to the delivery callback of the corresponding message.
@@ -562,106 +557,78 @@ where
         };
 
         let no_error = rdsys::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR;
-        let queue_full = rdsys::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__QUEUE_FULL;
-
-        // The native messages live on the stack and are reused for each chunk.
-        let mut messages = [MaybeUninit::<RDKafkaMessage>::uninit(); PRODUCE_BATCH_CHUNK_SIZE];
-        let mut first_err = no_error;
+        let total = records.len();
+        let total_c = i32::try_from(total).expect("too many records in batch");
+        let mut messages: Vec<RDKafkaMessage> = Vec::with_capacity(total);
 
         // Rejected records are compacted at the front of `records`, whose
         // buffer is then handed back to the caller. `records` is kept logically
         // empty in the meantime, so that a panic in user code (`ToBytes` or
         // `IntoOpaque`) leaks records rather than dropping them twice.
-        let total = records.len();
         let base = records.as_mut_ptr();
         // SAFETY: 0 is always a valid length.
         unsafe { records.set_len(0) };
-        let mut rejected = 0;
-        let mut start = 0;
 
-        while start < total {
-            let count = PRODUCE_BATCH_CHUNK_SIZE.min(total - start);
-
-            for (i, message) in messages[..count].iter_mut().enumerate() {
-                // SAFETY: `start + i < total`, and records from `start` onwards
-                // have not been touched yet.
-                let record = unsafe { &*base.add(start + i) };
-                let (payload, len) = as_bytes(record.payload);
-                let (key, key_len) = as_bytes(record.key);
-                // SAFETY: the opaque is moved out of the record. It is either
-                // handed over to librdkafka or written back below.
-                let opaque = unsafe { ptr::read(&record.delivery_opaque) };
-                message.write(RDKafkaMessage {
-                    err: no_error,
-                    rkt: native_topic.ptr(),
-                    partition,
-                    payload,
-                    len,
-                    key,
-                    key_len,
-                    offset: 0,
-                    _private: opaque.into_ptr(),
-                });
-            }
-
-            // The return value is the number of messages enqueued successfully.
-            // It is not needed, as the outcome of each message is reported in
-            // its `err` field.
-            unsafe {
-                rdsys::rd_kafka_produce_batch(
-                    native_topic.ptr(),
-                    partition,
-                    rdsys::RD_KAFKA_MSG_F_COPY,
-                    messages.as_mut_ptr().cast(),
-                    count as i32,
-                )
-            };
-
-            let mut is_queue_full = false;
-            for (i, message) in messages[..count].iter().enumerate() {
-                // SAFETY: the first `count` messages were initialized above.
-                let message = unsafe { message.assume_init_ref() };
-                // SAFETY: `rejected <= start + i < total`. The record at
-                // `start + i` is still initialized, except for its opaque.
-                unsafe {
-                    let record = base.add(start + i);
-                    if message.err == no_error {
-                        // librdkafka owns the opaque, but never received the
-                        // headers. The other fields don't need to be dropped.
-                        ptr::drop_in_place(&mut (*record).headers);
-                    } else {
-                        ptr::write(
-                            &mut (*record).delivery_opaque,
-                            C::DeliveryOpaque::from_ptr(message._private),
-                        );
-                        ptr::copy(record, base.add(rejected), 1);
-                        rejected += 1;
-                    }
-                }
-                if message.err != no_error {
-                    if first_err == no_error {
-                        first_err = message.err;
-                    }
-                    is_queue_full |= message.err == queue_full;
-                }
-            }
-            start += count;
-
-            // Like librdkafka does within a call, reject all the records that
-            // follow a full queue, so that they can't overtake rejected ones.
-            if is_queue_full {
-                break;
-            }
+        for i in 0..total {
+            // SAFETY: `i < total`, and this record has not been touched yet.
+            let record = unsafe { &*base.add(i) };
+            let (payload, len) = as_bytes(record.payload);
+            let (key, key_len) = as_bytes(record.key);
+            // SAFETY: the opaque is moved out of the record. It is either
+            // handed over to librdkafka or written back below.
+            let opaque = unsafe { ptr::read(&record.delivery_opaque) };
+            messages.push(RDKafkaMessage {
+                err: no_error,
+                rkt: native_topic.ptr(),
+                partition,
+                payload,
+                len,
+                key,
+                key_len,
+                offset: 0,
+                _private: opaque.into_ptr(),
+            });
         }
 
-        // SAFETY: records from `start` onwards are untouched, and are moved
-        // right after the `rejected` ones. All records up to the new length are
-        // thus initialized.
+        // The return value is the number of messages enqueued successfully. It
+        // is not needed, as the outcome of each message is reported in its
+        // `err` field.
         unsafe {
-            let untouched = total - start;
-            ptr::copy(base.add(start), base.add(rejected), untouched);
-            records.set_len(rejected + untouched);
+            rdsys::rd_kafka_produce_batch(
+                native_topic.ptr(),
+                partition,
+                rdsys::RD_KAFKA_MSG_F_COPY,
+                messages.as_mut_ptr(),
+                total_c,
+            )
+        };
+
+        let mut first_err = no_error;
+        let mut rejected = 0;
+        for (i, message) in messages.iter().enumerate() {
+            // SAFETY: `rejected <= i < total`. The record at `i` is still
+            // initialized, except for its opaque.
+            unsafe {
+                let record = base.add(i);
+                if message.err == no_error {
+                    // librdkafka owns the opaque, but never received the
+                    // headers. The other fields don't need to be dropped.
+                    ptr::drop_in_place(&mut (*record).headers);
+                    continue;
+                }
+                ptr::write(
+                    &mut (*record).delivery_opaque,
+                    C::DeliveryOpaque::from_ptr(message._private),
+                );
+                ptr::copy(record, base.add(rejected), 1);
+            }
+            rejected += 1;
+            if first_err == no_error {
+                first_err = message.err;
+            }
         }
+        // SAFETY: the first `rejected` records are initialized.
+        unsafe { records.set_len(rejected) };
 
         if records.is_empty() {
             Ok(())
@@ -900,7 +867,7 @@ where
         self.producer.send(record)
     }
 
-    /// Sends a batch of messages to Kafka.
+    /// Sends a batch of messages to Kafka in a single call.
     ///
     /// See the documentation for [`BaseProducer::produce_batch`] for details.
     #[allow(clippy::result_large_err)]
